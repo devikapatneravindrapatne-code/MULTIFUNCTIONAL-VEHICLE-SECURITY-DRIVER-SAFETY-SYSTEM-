@@ -1,0 +1,371 @@
+"""
+Smart Vehicle Security & Accident Detection System
+----------------------------------------------------
+Hardware : Raspberry Pi, Fingerprint Sensor (R305/R307), IR Sensor,
+           L298N Motor Driver, ADXL345 Accelerometer, GPS (NEO-6M),
+           GSM Module (SIM800L/SIM900A)
+
+Author   : [Your Name]
+Notes    : Run with sudo (GPIO access). Update SERIAL PORT / PIN
+           numbers to match your wiring before use.
+
+Install dependencies:
+    pip install pyserial pynmea2 adafruit-circuitpython-adxl34x adafruit-blinka pyfingerprint RPi.GPIO
+"""
+
+import time
+import serial
+import pynmea2
+import RPi.GPIO as GPIO
+from pyfingerprint.pyfingerprint import PyFingerprint
+
+try:
+    import board
+    import busio
+    import adafruit_adxl34x
+    HAS_ADXL_LIB = True
+except ImportError:
+    HAS_ADXL_LIB = False
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+# ---- GPIO PIN MAPPING (BCM numbering) ----
+IR_SENSOR_PIN     = 17     # Digital output from IR sensor (handlebar grip)
+MOTOR_IN1         = 23     # L298N direction pin 1
+MOTOR_IN2         = 24     # L298N direction pin 2
+MOTOR_EN          = 18     # L298N enable pin (PWM speed control)
+BUZZER_PIN        = 27     # Local buzzer for alerts
+RELAY_IGNITION    = 22     # Relay controlling ignition circuit
+
+# ---- SERIAL PORTS ----
+FINGERPRINT_PORT  = '/dev/ttyUSB0'
+FINGERPRINT_BAUD  = 57600
+GPS_PORT          = '/dev/ttyAMA0'
+GPS_BAUD          = 9600
+GSM_PORT          = '/dev/ttyUSB1'
+GSM_BAUD          = 9600
+
+# ---- SYSTEM PARAMETERS ----
+MAX_AUTH_ATTEMPTS      = 3
+ACCIDENT_THRESHOLD_G   = 2.8      # resultant acceleration threshold (in g)
+SPEED_FULL             = 100      # PWM duty cycle (%) when grip is present
+SPEED_STEP             = 10       # duty cycle reduction step per cycle
+SPEED_MIN              = 0
+OWNER_NUMBER           = "+91XXXXXXXXXX"
+EMERGENCY_NUMBER       = "+91YYYYYYYYYY"
+
+# ============================================================
+# GPIO SETUP
+# ============================================================
+
+def setup_gpio():
+    GPIO.setmode(GPIO.BCM)
+    GPIO.setwarnings(False)
+    GPIO.setup(IR_SENSOR_PIN, GPIO.IN)
+    GPIO.setup(MOTOR_IN1, GPIO.OUT)
+    GPIO.setup(MOTOR_IN2, GPIO.OUT)
+    GPIO.setup(MOTOR_EN, GPIO.OUT)
+    GPIO.setup(BUZZER_PIN, GPIO.OUT)
+    GPIO.setup(RELAY_IGNITION, GPIO.OUT)
+
+    GPIO.output(MOTOR_IN1, GPIO.HIGH)
+    GPIO.output(MOTOR_IN2, GPIO.LOW)
+    GPIO.output(RELAY_IGNITION, GPIO.LOW)
+    GPIO.output(BUZZER_PIN, GPIO.LOW)
+
+    pwm = GPIO.PWM(MOTOR_EN, 1000)   # 1 kHz PWM frequency
+    pwm.start(0)
+    return pwm
+
+
+# ============================================================
+# FINGERPRINT AUTHENTICATION MODULE
+# ============================================================
+
+class FingerprintAuth:
+    def __init__(self, port=FINGERPRINT_PORT, baud=FINGERPRINT_BAUD):
+        try:
+            self.sensor = PyFingerprint(port, baud, 0xFFFFFFFF, 0x00000000)
+            if not self.sensor.verifyPassword():
+                raise ValueError('Fingerprint sensor password verification failed.')
+            print('[Fingerprint] Sensor initialised. Templates stored:',
+                  self.sensor.getTemplateCount())
+        except Exception as e:
+            print('[Fingerprint] ERROR initialising sensor:', e)
+            self.sensor = None
+
+    def enroll(self):
+        """Enroll a new authorized user (run separately during setup)."""
+        if not self.sensor:
+            return False
+        print('[Fingerprint] Waiting for finger (1st scan)...')
+        while not self.sensor.readImage():
+            pass
+        self.sensor.convertImage(0x01)
+
+        print('[Fingerprint] Remove finger, then place same finger again...')
+        time.sleep(2)
+        while self.sensor.readImage():
+            pass
+
+        print('[Fingerprint] Waiting for finger (2nd scan)...')
+        while not self.sensor.readImage():
+            pass
+        self.sensor.convertImage(0x02)
+
+        if self.sensor.compareCharacteristics() == 0:
+            print('[Fingerprint] Fingers do not match. Enrollment failed.')
+            return False
+
+        self.sensor.createTemplate()
+        position = self.sensor.storeTemplate()
+        print(f'[Fingerprint] Enrolled successfully at position #{position}')
+        return True
+
+    def verify(self, timeout=8):
+        """Scan and match a fingerprint. Returns True if authorized."""
+        if not self.sensor:
+            return False
+        print('[Fingerprint] Place finger on sensor...')
+        start = time.time()
+        while not self.sensor.readImage():
+            if time.time() - start > timeout:
+                print('[Fingerprint] Timeout - no finger detected.')
+                return False
+
+        self.sensor.convertImage(0x01)
+        result = self.sensor.searchTemplate()
+        position_number = result[0]
+
+        if position_number == -1:
+            print('[Fingerprint] No match found.')
+            return False
+
+        print(f'[Fingerprint] Match found at position #{position_number}. Access granted.')
+        return True
+
+
+# ============================================================
+# GPS MODULE
+# ============================================================
+
+class GPSReader:
+    def __init__(self, port=GPS_PORT, baud=GPS_BAUD):
+        try:
+            self.ser = serial.Serial(port, baud, timeout=1)
+        except Exception as e:
+            print('[GPS] ERROR opening serial port:', e)
+            self.ser = None
+
+    def get_location(self, max_lines=50):
+        """Read NMEA sentences until a valid GPGGA/GPRMC fix is found."""
+        if not self.ser:
+            return None, None
+        for _ in range(max_lines):
+            try:
+                line = self.ser.readline().decode('ascii', errors='replace').strip()
+            except Exception:
+                continue
+            if line.startswith('$GPGGA') or line.startswith('$GNGGA'):
+                try:
+                    msg = pynmea2.parse(line)
+                    if msg.latitude and msg.longitude:
+                        return msg.latitude, msg.longitude
+                except pynmea2.ParseError:
+                    continue
+        return None, None
+
+
+# ============================================================
+# GSM MODULE
+# ============================================================
+
+class GSMAlert:
+    def __init__(self, port=GSM_PORT, baud=GSM_BAUD):
+        try:
+            self.ser = serial.Serial(port, baud, timeout=1)
+            time.sleep(1)
+            self._send_cmd('AT')
+            self._send_cmd('AT+CMGF=1')   # SMS text mode
+        except Exception as e:
+            print('[GSM] ERROR initialising module:', e)
+            self.ser = None
+
+    def _send_cmd(self, cmd, delay=0.5):
+        if not self.ser:
+            return ''
+        self.ser.write((cmd + '\r\n').encode())
+        time.sleep(delay)
+        return self.ser.read(self.ser.in_waiting or 1).decode(errors='replace')
+
+    def send_sms(self, number, message):
+        if not self.ser:
+            print('[GSM] Module not available - cannot send SMS.')
+            return False
+        try:
+            self.ser.write(f'AT+CMGS="{number}"\r'.encode())
+            time.sleep(0.5)
+            self.ser.write((message + chr(26)).encode())  # Ctrl+Z ends SMS
+            time.sleep(3)
+            print(f'[GSM] Message sent to {number}: {message}')
+            return True
+        except Exception as e:
+            print('[GSM] ERROR sending SMS:', e)
+            return False
+
+
+# ============================================================
+# ACCELEROMETER MODULE (ADXL345 over I2C)
+# ============================================================
+
+class AccelerometerMonitor:
+    def __init__(self):
+        self.sensor = None
+        if HAS_ADXL_LIB:
+            try:
+                i2c = busio.I2C(board.SCL, board.SDA)
+                self.sensor = adafruit_adxl34x.ADXL345(i2c)
+            except Exception as e:
+                print('[ADXL] ERROR initialising accelerometer:', e)
+        else:
+            print('[ADXL] Library not available - accident detection disabled.')
+
+    def get_resultant_g(self):
+        """Returns resultant acceleration magnitude in g."""
+        if not self.sensor:
+            return 1.0  # gravity baseline, no accident
+        x, y, z = self.sensor.acceleration   # m/s^2
+        g = 9.80665
+        magnitude = ((x ** 2 + y ** 2 + z ** 2) ** 0.5) / g
+        return magnitude
+
+    def accident_detected(self, threshold=ACCIDENT_THRESHOLD_G):
+        return self.get_resultant_g() >= threshold
+
+
+# ============================================================
+# MOTOR / IGNITION CONTROL
+# ============================================================
+
+class MotorController:
+    def __init__(self, pwm):
+        self.pwm = pwm
+        self.current_speed = 0
+
+    def ignition_on(self):
+        GPIO.output(RELAY_IGNITION, GPIO.HIGH)
+        self.set_speed(SPEED_FULL)
+        print('[Motor] Ignition ON.')
+
+    def ignition_off(self):
+        self.set_speed(0)
+        GPIO.output(RELAY_IGNITION, GPIO.LOW)
+        print('[Motor] Ignition OFF / locked.')
+
+    def set_speed(self, duty_cycle):
+        duty_cycle = max(0, min(100, duty_cycle))
+        self.pwm.ChangeDutyCycle(duty_cycle)
+        self.current_speed = duty_cycle
+
+    def ramp_down(self, step=SPEED_STEP):
+        """Gradually reduce speed when handlebar grip is released."""
+        new_speed = max(SPEED_MIN, self.current_speed - step)
+        self.set_speed(new_speed)
+        print(f'[Motor] Grip released - speed reduced to {new_speed}%')
+
+    def ramp_up(self, step=SPEED_STEP):
+        """Restore speed when grip is detected again."""
+        new_speed = min(SPEED_FULL, self.current_speed + step)
+        self.set_speed(new_speed)
+
+
+# ============================================================
+# ALERT HELPERS
+# ============================================================
+
+def buzz(duration=1.0):
+    GPIO.output(BUZZER_PIN, GPIO.HIGH)
+    time.sleep(duration)
+    GPIO.output(BUZZER_PIN, GPIO.LOW)
+
+
+def maps_link(lat, lon):
+    if lat is None or lon is None:
+        return "Location unavailable"
+    return f"https://maps.google.com/?q={lat},{lon}"
+
+
+# ============================================================
+# MAIN CONTROL LOOP
+# ============================================================
+
+def main():
+    pwm = setup_gpio()
+    fingerprint = FingerprintAuth()
+    gps = GPSReader()
+    gsm = GSMAlert()
+    accel = AccelerometerMonitor()
+    motor = MotorController(pwm)
+
+    try:
+        # ---------------- AUTHENTICATION PHASE ----------------
+        authorized = False
+        for attempt in range(1, MAX_AUTH_ATTEMPTS + 1):
+            print(f'\n[System] Authentication attempt {attempt}/{MAX_AUTH_ATTEMPTS}')
+            if fingerprint.verify():
+                authorized = True
+                break
+            buzz(0.3)
+
+        if not authorized:
+            print('[System] Authentication failed. Ignition locked. Sending theft alert...')
+            lat, lon = gps.get_location()
+            gsm.send_sms(
+                OWNER_NUMBER,
+                f"ALERT: Unauthorized ignition attempt on your vehicle. "
+                f"Location: {maps_link(lat, lon)}"
+            )
+            motor.ignition_off()
+            buzz(2)
+            return  # Halt system; vehicle remains locked
+
+        # ---------------- IGNITION ENABLED ----------------
+        motor.ignition_on()
+        print('[System] Vehicle active. Monitoring handlebar grip and impact sensors...\n')
+
+        # ---------------- MONITORING LOOP ----------------
+        accident_reported = False
+        while True:
+            grip_detected = GPIO.input(IR_SENSOR_PIN) == GPIO.LOW  # adjust polarity to your sensor
+
+            if grip_detected:
+                motor.ramp_up()
+            else:
+                motor.ramp_down()
+
+            if not accident_reported and accel.accident_detected():
+                print('[System] Possible ACCIDENT detected!')
+                buzz(2)
+                lat, lon = gps.get_location()
+                gsm.send_sms(
+                    EMERGENCY_NUMBER,
+                    f"SOS! Accident detected. Rider may need help. "
+                    f"Location: {maps_link(lat, lon)}"
+                )
+                accident_reported = True  # avoid repeated spam alerts
+                motor.set_speed(0)        # stop vehicle after accident
+
+            time.sleep(0.5)
+
+    except KeyboardInterrupt:
+        print('\n[System] Shutting down (keyboard interrupt).')
+    finally:
+        pwm.stop()
+        GPIO.cleanup()
+
+
+if __name__ == '__main__':
+    main()
